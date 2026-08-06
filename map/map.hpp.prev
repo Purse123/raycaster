@@ -1,0 +1,297 @@
+#pragma once
+/**********************************
+NO RAII
+    Tile* tiles = new Tile[1000];  // Acquire memory
+    FILE* log = fopen("log.txt", "w");  // Acquire file
+    
+    // Let's say this function does 50 things...
+    
+    if (some_condition) {
+        delete[] tiles;
+        fclose(log);
+        return;  // We remembered to clean up! Good!
+    }
+
+    if (!dangerous_operation()) { // We remembered to clean up! Good!
+        delete ptr;
+        return;
+    }
+    
+    // What if this function calls another function that throws?
+    dangerous_operation();  // 💥 EXCEPTION THROWN!
+    
+    // The code below NEVER runs because exception jumps out!
+    delete[] tiles;   // ❌ Memory leak!
+    fclose(log);      // ❌ File handle leak!
+    
+**The Golden Rule of RAII**
+Every resource (memory, file, lock, socket, handle) should be wrapped in a class
+whose constructor acquires it and destructor releases it.
+
+1. Memory management:
+class Map {
+private:
+    std::vector<std::vector<Tile>> tiles;
+    // RAII: vector manages memory
+    // When Map is destroyed, vector's destructor frees all tile memory
+};
+
+2. File Handling
+// Inside Map::load_from_file():
+std::ifstream file(path);  // RAII: file opens in constructor
+// Read the file...
+// No need to call file.close()! Destructor closes it automatically
+// Destructor runs and closes file
+
+3. Move Operations
+Map(Map&& other) noexcept = default;  // Move constructor
+// Transfers ownership of 'tiles' vector to new Map
+// Old Map's tiles become empty (no double-free!)
+
+**********************************/
+
+
+/**
+1: Don't Use noexcept With new
+void dangerousNoExcept() noexcept {
+    int* ptr = new int(42);  // 💥 If allocation fails:
+    // 1. std::bad_alloc exception is thrown
+    // 2. noexcept catches it
+    // 3. std::terminate() is called
+    // 4. Program crashes immediately!
+    
+    delete ptr;  // This never runs
+}
+
+2: Use new(std::nothrow) with noexcept
+   int* ptr = new(std::nothrow) int(42);
+    
+    if (!ptr) {
+    // Allocation failed, but no exception thrown!
+    // We can handle it gracefully
+    return;  // Or handle error somehow
+    }
+
+    delete ptr;  // Clean up
+
+3: Pre-allocate Memory (Advanced): char buffer[sizeof(int)];
+**/
+
+namespace game {
+  // Error types for better handling,
+  // enum class: prevent implicit conversion to int
+  enum class MapLoadError {
+    // File doesnt exist at specified path
+    FileNotFound,
+    
+    // File exist but cant be opened (permission, lock by another proc)
+    FileOpenFailed,
+
+    // File size 0 bytes
+    EmptyFile,
+
+    // File contain character other than '0' and '1'
+    InvalidCharacter,
+
+    // Map row are inconsistent width (not all same length)
+    InvalidWidths,
+
+    // Map exceed MAP_MAX_HEIGHT (prevent memory bomb attack)
+    TooManyRows,
+    
+    // Failed to allocate memory for map data
+    MemoryAllocFailed
+  };
+
+  // MapLoadError to error msg
+  const char* mapLoadErrorToString(MapLoadError error) noexcept;
+
+
+  /**
+   *@type: Tile
+   *@breif: Tile Type for map grid, represent walkable vs blocked cell
+   *@notes:
+   * - values 0 (open space) and 1 (obstacle) for direct mapping from file.
+   * - uint8_t for less memory usage
+   */
+  enum class Tile : uint8_t {
+    Empty = 0,
+    Wall = 1
+  };
+
+  /**
+   *@class: Map
+   *@breif: Modern Map class with RAII
+   *
+   *@note:
+   * - RAII (Resource Acquisition Is Initialization):
+   *   - Memory allocated in constructor and free on destructor automatically
+   *   - No manual delete call and no memory leaks
+   *
+   * - c++ standards features:
+   *   - std::excepted (C++23) for explicit error handling [https://en.cppreference.com/cpp/utility/expected]
+   *   - std::filesystem for cross-platform paths [https://cppreference.com/cpp/filesystem]
+   *   - noexcept for function will not throw exceptions
+   *   - [[nodiscard]] for prevent ignoring return values(gives warning)
+   */
+  class Map {
+  public:
+    // #############################################
+    //            DEFAULT CONSTRUCTOR
+    // #############################################
+    //   When any constructor is created the compiler assume you want full control
+    //   and stops creating the automatic default constructor.
+    //   but with =default; it generate std no-arg constructor anyway
+    Map() = default;
+
+    // #############################################
+    //              MOVING OPERATION
+    // #############################################
+    // Map(Map&&) is move constructor while disabling copy semantics
+    // Tells compiler to generate code that "steals" resource (like pointer)
+    // from other instead of copying them
+    // 
+    // noexcept guarantees move never throws an exception
+    // void myFunction() noexcept {
+    //     // Can't throw exceptions here
+    //     // If it DOES throw, program terminates (std::terminate)
+    // }
+    // 
+    // eg: Map m2 = std::move(m1);
+    Map(Map&& other) noexcept = default;
+    Map& operator=(Map&& other) noexcept = default;
+
+    // #############################################
+    //                COPY DISABLE
+    // #############################################
+    // RAII principle: Explicit ownership, not implicit sharing
+    // Map are unique data not shared resources
+    //
+    // If copy is needed (copying intentionally, not accidental):
+    // Map copy = Map::load_from_file("same.txt").value();
+    // Or implement clone() method
+    Map(const Map&) = delete;	// Map m2 = m1 (disable)
+    Map& operator=(const Map&) = delete; // m2 = m1 (disable)
+
+    // #############################################
+    //                FACTORY METHOD 
+    // #############################################
+    // Loading from file
+    // path (cross-platform path handling)
+    // returns valid Map or error code
+    //
+    // USAGE EXAMPLE:
+    //   auto result = Map::load_from_file("map.txt");
+    //   if (!result) {
+    //     handle_error
+    //   }
+    //   Map myMap = std::move(result.value());
+    static std::expected<Map, MapLoadError>
+    load_from_file(const std::filesystem::path& path);
+
+    // #############################################
+    //                 ACCESS-ors
+    // #############################################
+    // for read-only properties
+    // Why [[nodiscard]]? Prevents ignoring return value:
+    // get_width();  // Compiler warning: return value ignored
+    [[nodiscard]] int get_width() const noexcept { return width; }
+    [[nodiscard]] int get_height() const noexcept { return height; }
+
+    // #############################################
+    //                 TILE ACCESS
+    // #############################################
+    // Bound-checked tile access (slow but safe)
+    // This function does bounds check EVERY call.
+    //   - For inner loops (pathfinding, rendering) use operator() instead.
+    //   - For user input or external calls, use this safe version.
+    //
+    // std::optional returns Tile if valid or std::nullopt if out of bounds.
+    //   
+    // USAGE:
+    //   auto tile = map.get_tile(100, 200);
+    //   if (tile) {
+    //       // Safe: we know it's valid
+    //   }
+    //
+    // SEE ALSO: Tile operator()(int x, int y);
+    [[nodiscard]] std::optional<Tile> get_tile(int x, int y) const noexcept;
+
+    // Unchecked access (for performance)
+    // USAGE: pathfinding, A*, BFS or other algo for fast
+    // Passing invalid coord -> undefined behavior
+    // SEE ALSO: optinal<Tile> get_tile(int x, int y);
+    [[nodiscard]] Tile operator()(int x, int y) const noexcept;
+
+    // #############################################
+    //             GAME LOGIC HELPER
+    // #############################################
+    // Check if position is walkable
+    // Empty = walkable, Wall = blocked
+    // [TODO] Lava = walkable but hurts
+    [[nodiscard]] bool is_walkable(int x, int y) const noexcept;
+
+    // #############################################
+    //               DEBUG UTILITY
+    // #############################################
+    // Debug printing
+    // Prints ASCII art of map (0 for empty, 1 for wall)
+    void debug_print() const;
+
+    // #############################################
+    //              MEMORY MANAGEMENT
+    // #############################################
+    // Clear all tiles (releases memory)
+    // WHY NOT in destructor? Destructor already releases memory.
+    // clear() is for reusing Map object (loading multiple levels).
+    void clear() noexcept;
+
+  private:
+    // #############################################
+    //              PRIVATE MEMORY
+    // #############################################
+
+    // Why tiles vector of vector instead of flat 1D
+    //   - Each row owns its memory (RAII automatically)
+    //   - Allow non-rectangular maps (we use rectangular for now)
+    // 
+    // tiles[x+y*width] is faster(cache friendly) but:
+    //   - 
+    std::vector<std::vector<Tile>> tiles;
+    int width = 0, height = 0;
+    
+    // #############################################
+    //             INTERNAL HELPERS
+    // #############################################
+    // Internal loading logic
+    std::expected<void, MapLoadError>
+    load(const std::filesystem::path& path);
+
+    // validate single line
+    static bool validate_line(std::string_view line, int line_number) noexcept;
+
+    // build title grid from validate line
+    std::expected<void, MapLoadError>
+    build_tiles(std::vector<std::string>&& raw_lines);
+  };
+
+  // configuration structure
+  struct MapLoadConfig {
+    int max_height        = 1000;
+    int max_width         = 1000;
+    bool skip_empty_lines = true;
+    bool trim_whitespace  = true;
+  };
+
+  // convenience loader function (C-style interface)
+  //
+  // seperate class with static method for extensible and 
+  // backward compatibility (old code calls MapLoader::load() not Map::load_from_file())
+  //
+  // seperate from load_from_file, bcz adding parameter breaks existing code
+  class MapLoader {
+  public:
+    static std::expected<Map, MapLoadError>
+    load(const std::filesystem::path& path, const MapLoadConfig& config = {});
+  };
+}
